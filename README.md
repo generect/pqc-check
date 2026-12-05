@@ -72,7 +72,7 @@ We ran this against roughly 50 endpoints and 10 servers of a startup. Lessons th
 2. **On Ubuntu 22.04/24.04, nginx from packages cannot do ML-KEM.** It links to OpenSSL 3.0. Ubuntu 26.04 LTS ships OpenSSL 3.5.5, nginx 1.28.3 and OpenSSH 10.2. Caddy (Go >= 1.24) and anything on OpenSSL 3.5's default group list (Debian 13, Alpine >= 3.22 images) negotiate it without configuration.
 3. **Containers run ahead of the host.** On the same mail server, IMAP (Dovecot) negotiated ML-KEM out of the box, while SMTP (Postfix) did not. Postfix keeps its own group list (`tls_eecdh_auto_curves`), and that list had no ML-KEM.
 4. **SSH is in better shape than you think.** OpenSSH >= 9.0 uses the `sntrup761x25519` post-quantum hybrid by default, and every server we checked negotiated it. `mlkem768x25519` needs OpenSSH >= 9.9.
-5. **Probe database ports too.** Postgres in Docker often runs with `ssl=off`. If app servers and the database sit in different data centers, that traffic is plaintext on the internet. That is today's problem, not a quantum one.
+5. **Probe database ports too.** A database is a TLS endpoint like any other, and `pqc-check tls db.example.com:5432` speaks the PostgreSQL and MySQL STARTTLS. Database images often ship with `ssl = off`, and PostgreSQL offers hybrid groups only from version 18 (`ssl_groups`).
 6. **Certificate renewals copied between servers can be time bombs.** A renewal config referenced an ACME account that only existed on the old server. `certbot renew --dry-run` passed because it uses the staging account. Only a real forced renewal showed the failure.
 
 ## Fixing what it finds
