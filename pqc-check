@@ -55,7 +55,7 @@ starttls_for_port() {
 # s_client wrapper: prints the full s_client output for HOST PORT plus extra args
 sclient() {
   local host="$1" port="$2"; shift 2
-  local st; st=$(starttls_for_port "$port")
+  local st; st=${ST_FORCE:-$(starttls_for_port "$port")}
   local args=(-connect "$host:$port" -servername "${SNI:-$host}")
   [ -n "$st" ] && args+=(-starttls "$st")
   echo | timeout "$TIMEOUT" openssl s_client "${args[@]}" "$@" 2>&1
@@ -119,7 +119,18 @@ probe_tls() {
   if [[ "$hp" == *:* ]]; then host="${hp%:*}"; port="${hp##*:}"; else host="$hp"; port=443; fi
 
   # 1) what a current browser gets: hybrid first, classical fallback allowed
+  local ST_FORCE=""   # read by sclient; set below when a database answers STARTTLS on a non-standard port
   local o1; o1=$(sclient "$host" "$port" -groups X25519MLKEM768:X25519:secp256r1:secp384r1 -showcerts)
+  if ! hs_ok "$o1" && [ -z "$(starttls_for_port "$port")" ]; then
+    # A database published on another port (5431, 15432, 3307) still wants its STARTTLS. PostgreSQL 17+ also
+    # accepts TLS directly, older ones do not, and without this retry they were reported as "no TLS on this port".
+    local st ot
+    for st in postgres mysql; do
+      ST_FORCE=$st; ot=$(sclient "$host" "$port" -groups X25519MLKEM768:X25519:secp256r1:secp384r1 -showcerts)
+      if hs_ok "$ot"; then o1="$ot"; break; fi
+      ST_FORCE=""
+    done
+  fi
   if ! hs_ok "$o1"; then
     # Only TLS 1.0/1.1 left on the server? Modern clients refuse it, so the first handshake fails.
     local ol=""

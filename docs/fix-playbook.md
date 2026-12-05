@@ -114,6 +114,10 @@ ssl_groups = 'X25519MLKEM768:X25519:prime256v1'
 
 `pqc-check tls db.example.com:5432` uses Postgres STARTTLS. `FAIL (no TLS on this port)` means the server refused TLS.
 
+PostgreSQL 17 and older offer one curve only (`ssl_ecdh_curve`, default `prime256v1`), so they stay `CLASSICAL` whatever OpenSSL is underneath. The hybrid needs PostgreSQL 18 for `ssl_groups`. [tested: PostgreSQL 14.12 with OpenSSL 3.0.11 took `prime256v1` and refused an X25519-only offer]
+
+Turning TLS on without a restart, the way we did it on four production databases: put `server.crt` and `server.key` into the data directory (key `0600`, owned by the database user), `ALTER SYSTEM SET ssl = on; SELECT pg_reload_conf();`, then open a test connection with `sslmode=require` right away. If the test fails, `ALTER SYSTEM RESET ssl` and reload: a server left with `ssl = on` and a certificate it cannot load keeps running, but will not start after the next restart. [tested]
+
 ## OpenSSH
 
 Check what you really negotiate:
