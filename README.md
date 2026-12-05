@@ -47,7 +47,7 @@ Requirements: bash and either OpenSSL >= 3.5 plus OpenSSH >= 9.9 locally, or Doc
 
 ## What it checks
 
-`tls HOST[:PORT]`. Port 443 is the default. 25/587, 143, 110, 21, 5432, 3306, 389 and 5222 use the matching STARTTLS, so mail and databases work too.
+`tls HOST[:PORT]`. Port 443 is the default. 25/587, 143, 110, 21, 5432, 3306, 389 and 5222 use the matching STARTTLS, so mail and databases work too. On any other port the probe tries plain TLS first and then the PostgreSQL and MySQL STARTTLS, so a database published on 5431 or 3307 is measured too.
 
 | column | meaning |
 |---|---|
