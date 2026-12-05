@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# pqc-check: is your TLS and SSH post-quantum yet? Read-only probes, no logins, no config changes.
+#
+#   pqc-check tls  HOST[:PORT][/SNI] ...  key exchange, protocols, certificate keys (web, SMTP, IMAP, Postgres, MySQL)
+#   pqc-check ssh  HOST[:PORT] ...   key exchange your SSH really negotiates, auth methods the server offers
+#   pqc-check host                   run ON a server: can its OpenSSL / OpenSSH / nginx do ML-KEM at all?
+#   pqc-check selftest               probe public reference hosts and assert the expected verdicts
+#
+# Needs OpenSSL >= 3.5 (ML-KEM) and OpenSSH >= 9.9 (mlkem768x25519) on the machine that runs the probes.
+# If the local tools are older (Ubuntu 22.04/24.04 ship OpenSSL 3.0), it re-runs itself in a small
+# Alpine container built from the Dockerfile next to this script.
+set -uo pipefail
+
+VERSION="0.1.0"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+IMAGE="${PQC_CHECK_IMAGE:-pqc-check:$VERSION}"
+TIMEOUT="${PQC_CHECK_TIMEOUT:-10}"
+JOBS="${PQC_CHECK_JOBS:-6}"
+
+die() { echo "pqc-check: $*" >&2; exit 2; }
+
+ver_ge() { # ver_ge 3.5.1 3.5 -> true
+  [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]
+}
+
+local_tools_ok() {
+  local ov sv
+  ov=$(openssl version 2>/dev/null | awk '{print $2}')
+  sv=$(ssh -V 2>&1 | sed -nE 's/^OpenSSH_([0-9]+\.[0-9]+).*/\1/p')
+  [ -n "$ov" ] && ver_ge "$ov" 3.5 && [ -n "$sv" ] && ver_ge "$sv" 9.9
+}
+
+maybe_reexec_in_docker() {
+  [ "${PQC_CHECK_IN_DOCKER:-}" = 1 ] && return 0
+  local_tools_ok && return 0
+  command -v docker >/dev/null 2>&1 || die "local OpenSSL/OpenSSH are too old for ML-KEM probes (need OpenSSL>=3.5, OpenSSH>=9.9) and docker is not available"
+  if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    echo "pqc-check: local OpenSSL/OpenSSH too old, building probe image $IMAGE (once)..." >&2
+    docker build -q -t "$IMAGE" "$SELF_DIR" >/dev/null || die "docker build failed"
+  fi
+  local tty=(); [ -t 0 ] && [ -t 1 ] && tty=(-t)
+  exec docker run --rm -i "${tty[@]}" --network host -e PQC_CHECK_IN_DOCKER=1 \
+    -e PQC_CHECK_TIMEOUT -e PQC_CHECK_JOBS -e PQC_CHECK_FORMAT \
+    -v "$SELF_DIR":/opt/pqc-check:ro "$IMAGE" /opt/pqc-check/pqc-check "$@"
+}
+
+# ---------------------------------------------------------------- TLS
+starttls_for_port() {
+  case "$1" in
+    25|587|2525) echo smtp ;; 143) echo imap ;; 110) echo pop3 ;; 21) echo ftp ;;
+    5432) echo postgres ;; 3306) echo mysql ;; 389) echo ldap ;; 5222) echo xmpp ;; *) echo "" ;;
+  esac
+}
+
+# s_client wrapper: prints the full s_client output for HOST PORT plus extra args
+sclient() {
+  local host="$1" port="$2"; shift 2
+  local st; st=$(starttls_for_port "$port")
+  local args=(-connect "$host:$port" -servername "${SNI:-$host}")
+  [ -n "$st" ] && args+=(-starttls "$st")
+  echo | timeout "$TIMEOUT" openssl s_client "${args[@]}" "$@" 2>&1
+}
+
+hs_ok()    { grep -qE '^New, TLSv[0-9.]+, Cipher is [A-Z0-9_-]+' <<<"$1" && ! grep -q 'Cipher is (NONE)' <<<"$1"; }
+hs_proto() { # the negotiated protocol; the 'New, TLSvX' line names the cipher's version, not the protocol's
+  local p; p=$(sed -nE 's/^Protocol: (TLSv[0-9.]+).*/\1/p' <<<"$1" | head -1)
+  [ -z "$p" ] && p=$(sed -nE 's/^ +Protocol +: (TLSv[0-9.]+).*/\1/p' <<<"$1" | head -1)
+  echo "${p:-?}"
+}
+hs_group() {
+  local g
+  g=$(sed -nE 's/^Negotiated TLS1\.3 group: ([A-Za-z0-9]+).*/\1/p' <<<"$1" | head -1)
+  if [ -z "$g" ] || [ "$g" = "<NULL>" ]; then
+    # TLS 1.2: "Peer Temp Key: X25519, 253 bits" or "ECDH, prime256v1, 256 bits"
+    g=$(sed -nE 's/^(Peer|Server) Temp Key: (ECDH, )?([A-Za-z0-9-]+).*/\3/p' <<<"$1" | head -1)
+  fi
+  echo "${g:--}"
+}
+
+key_desc() { # PEM on stdin -> "EC-P256" / "RSA-2048" / "ML-DSA-65" ...
+  local t; t=$(openssl x509 -noout -text 2>/dev/null) || { echo "?"; return; }
+  local alg curve bits
+  alg=$(sed -nE 's/^ *Public Key Algorithm: (.*)/\1/p' <<<"$t" | head -1)
+  curve=$(sed -nE 's/^ *ASN1 OID: ([a-z0-9]+).*/\1/p' <<<"$t" | head -1)
+  bits=$(sed -nE 's/.*Public-Key: \(([0-9]+) bit\).*/\1/p' <<<"$t" | head -1)
+  case "$alg" in
+    id-ecPublicKey) case "$curve" in prime256v1) echo EC-P256;; secp384r1) echo EC-P384;; secp521r1) echo EC-P521;; *) echo "EC-$curve";; esac ;;
+    rsaEncryption) echo "RSA-$bits" ;;
+    ED25519) echo Ed25519 ;;
+    *) echo "${alg:-?}" ;;
+  esac
+}
+
+# chain analysis from one -showcerts output: "LEAFKEY|CAKEYS|P256CA(yes/no)"
+chain_info() {
+  local out="$1" n=0 cur="" leaf="" cas="" p256=no
+  local -a pems=()
+  while IFS= read -r line; do
+    if [[ $line == *"BEGIN CERTIFICATE"* ]]; then cur="$line"$'\n'; continue; fi
+    if [ -n "$cur" ]; then
+      cur+="$line"$'\n'
+      if [[ $line == *"END CERTIFICATE"* ]]; then pems+=("$cur"); cur=""; fi
+    fi
+  done <<<"$out"
+  for pem in "${pems[@]}"; do
+    n=$((n+1))
+    local k isca
+    k=$(key_desc <<<"$pem")
+    isca=$(openssl x509 -noout -text 2>/dev/null <<<"$pem" | grep -c 'CA:TRUE')
+    if [ "$n" = 1 ] && [ "$isca" = 0 ]; then leaf="$k"
+    else cas+="${cas:+,}$k"; [ "$k" = EC-P256 ] && p256=yes; fi
+  done
+  echo "${leaf:--}|${cas:--}|$p256"
+}
+
+probe_tls() {
+  local hp="$1" host port SNI=""
+  if [[ "$hp" == */* ]]; then SNI="${hp#*/}"; hp="${hp%%/*}"; fi   # 203.0.113.5:443/example.com probes an origin by IP with the right SNI
+  if [[ "$hp" == *:* ]]; then host="${hp%:*}"; port="${hp##*:}"; else host="$hp"; port=443; fi
+
+  # 1) what a current browser gets: hybrid first, classical fallback allowed
+  local o1; o1=$(sclient "$host" "$port" -groups X25519MLKEM768:X25519:secp256r1:secp384r1 -showcerts)
+  if ! hs_ok "$o1"; then
+    # Only TLS 1.0/1.1 left on the server? Modern clients refuse it, so the first handshake fails.
+    local ol=""
+    for v in -tls1_1 -tls1; do
+      ol=$(sclient "$host" "$port" "$v" -cipher 'DEFAULT@SECLEVEL=0' -showcerts)
+      if hs_ok "$ol"; then
+        local ci leaf cas p256; ci=$(chain_info "$ol"); IFS='|' read -r leaf cas p256 <<<"$ci"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$host${SNI:+/$SNI}" "$port" "$(hs_proto "$ol")" "$(hs_group "$ol")" "no" "$(hs_proto "$ol")" "$leaf" "$cas" "LEGACY-ONLY (TLS 1.0/1.1; current clients refuse it)"
+        return
+      fi
+    done
+    local why="handshake failed"
+    grep -qiE "didn't find starttls|STARTTLS not supported|unexpected eof|no peer certificate" <<<"$o1" && why="no TLS on this port"
+    grep -qiE "alert protocol version|unsupported protocol" <<<"$o1" && why="no common TLS version"
+    grep -qiE "Connection refused|connect:errno|Name or service not known|getaddrinfo|BIO_lookup|timed out" <<<"$o1" && why="unreachable"
+    printf '%s\t%s\t-\t-\t-\t-\t-\t-\t%s\n' "$host${SNI:+/$SNI}" "$port" "FAIL ($why)"
+    return
+  fi
+  local proto group; proto=$(hs_proto "$o1"); group=$(hs_group "$o1")
+  # 2) hybrid only: proves support, no fallback possible
+  local pq=no; hs_ok "$(sclient "$host" "$port" -tls1_3 -groups X25519MLKEM768)" && pq=yes
+  # 3) legacy protocols still accepted?
+  local legacy=""
+  hs_ok "$(sclient "$host" "$port" -tls1_1 -cipher 'DEFAULT@SECLEVEL=0')" && legacy+="1.1,"
+  hs_ok "$(sclient "$host" "$port" -tls1   -cipher 'DEFAULT@SECLEVEL=0')" && legacy+="1.0,"
+  legacy="${legacy%,}"
+  # 4) certificates
+  local ci leaf cas p256; ci=$(chain_info "$o1"); IFS='|' read -r leaf cas p256 <<<"$ci"
+
+  local verdict notes=""
+  if [ "$pq" = yes ] && [ "$group" = X25519MLKEM768 ]; then verdict="PQ-HYBRID"
+  elif [ "$pq" = yes ]; then verdict="PQ-CAPABLE (prefers $group)"
+  elif [ "$proto" != "TLSv1.3" ]; then verdict="NO-TLS1.3 (PQ impossible)"
+  else verdict="CLASSICAL"; fi
+  [ -n "$legacy" ] && notes+="accepts TLS $legacy; "
+  [ "$p256" = yes ] && notes+="CA key P-256: Chrome distrust 2027-03-15; "
+  case "$leaf" in EC-P256) notes+="leaf P-256 (LE recommends P-384); ";; RSA-2048) notes+="leaf RSA-2048 (LE recommends RSA-3072); ";; esac
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$host${SNI:+/$SNI}" "$port" "$proto" "$group" "$pq" "${legacy:--}" "$leaf" "$cas" "$verdict${notes:+ | ${notes%; }}"
+}
+
+# ---------------------------------------------------------------- SSH
+probe_ssh() {
+  local hp="$1" host port
+  if [[ "$hp" == *:* ]]; then host="${hp%:*}"; port="${hp##*:}"; else host="$hp"; port=22; fi
+  local v; v=$(timeout $((TIMEOUT+5)) ssh -vv -p "$port" -o BatchMode=yes -o ConnectTimeout="$TIMEOUT" \
+      -o PreferredAuthentications=none -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o KexAlgorithms='mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group14-sha256,diffie-hellman-group16-sha512' \
+      "pqc-check-probe@$host" true 2>&1 | tr -d '\r')
+  local banner kex hk auth srvkex
+  banner=$(sed -nE 's/.*[Rr]emote software version ([^ ]+).*/\1/p' <<<"$v" | head -1)
+  kex=$(sed -nE 's/.*kex: algorithm: ([^ ]+).*/\1/p' <<<"$v" | head -1)
+  hk=$(sed -nE 's/.*kex: host key algorithm: ([^ ]+).*/\1/p' <<<"$v" | head -1)
+  auth=$(sed -nE 's/.*Authentications that can continue: ([^ ]+).*/\1/p' <<<"$v" | head -1)
+  # server KEXINIT proposal (first "KEX algorithms:" after "peer server KEXINIT proposal")
+  srvkex=$(awk '/peer server KEXINIT proposal/{f=1} f && /KEX algorithms:/{sub(/.*KEX algorithms: /,""); print; exit}' <<<"$v")
+  if [ -z "$kex" ]; then printf '%s\t%s\t%s\t-\t-\t-\t-\t%s\n' "$host" "$port" "${banner:--}" "FAIL (no SSH handshake)"; return; fi
+  local offered=""
+  grep -q 'mlkem768x25519' <<<"$srvkex" && offered+="mlkem768x25519,"
+  grep -q 'sntrup761x25519' <<<"$srvkex" && offered+="sntrup761x25519,"
+  offered="${offered%,}"
+  local verdict
+  case "$kex" in
+    mlkem768x25519*) verdict="PQ-HYBRID (ML-KEM)";;
+    sntrup761x25519*) verdict="PQ-HYBRID (NTRU Prime; ML-KEM needs OpenSSH >= 9.9 on the server)";;
+    *) verdict="CLASSICAL";;
+  esac
+  [[ ",$auth," == *",password,"* || ",$auth," == *",keyboard-interactive,"* ]] && verdict+=" | password login offered"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$host" "$port" "${banner:--}" "$kex" "${offered:-none}" "${hk:--}" "${auth:--}" "$verdict"
+}
+
+# ---------------------------------------------------------------- host inventory (run on the server)
+host_report() {
+  local S=""; [ "$(id -u)" != 0 ] && command -v sudo >/dev/null && sudo -n true 2>/dev/null && S="sudo -n"
+  local ov sv
+  ov=$(openssl version 2>/dev/null | awk '{print $2}')
+  sv=$(ssh -V 2>&1 | sed -nE 's/^OpenSSH_([0-9]+\.[0-9]+(p[0-9]+)?).*/\1/p')
+  echo "host:     $(hostname)"
+  [ -r /etc/os-release ] && echo "os:       $(. /etc/os-release; echo "$PRETTY_NAME")"
+  echo "openssl:  ${ov:-not found}  -> ML-KEM in TLS: $( [ -n "$ov" ] && ver_ge "$ov" 3.5 && echo yes || echo 'no (needs >= 3.5)')"
+  echo "openssh:  ${sv:-not found}  -> mlkem768x25519: $( [ -n "$sv" ] && ver_ge "${sv%%p*}" 9.9 && echo yes || echo 'no (needs >= 9.9)'); sntrup761x25519: $( [ -n "$sv" ] && ver_ge "${sv%%p*}" 8.5 && echo yes || echo no)"
+  if command -v nginx >/dev/null 2>&1; then
+    local nv; nv=$($S nginx -V 2>&1)
+    echo "nginx:    $(sed -nE 's/^nginx version: (.*)/\1/p' <<<"$nv") $(grep -oE 'built with OpenSSL [^ ]+' <<<"$nv") $(grep -oE 'running with OpenSSL [^ ]+' <<<"$nv")"
+    local cfg; cfg=$($S nginx -T 2>/dev/null)
+    if [ -n "$cfg" ]; then
+      echo "  ssl_protocols:   $(grep -E '^\s*ssl_protocols' <<<"$cfg" | sed -E 's/^\s*ssl_protocols\s+//; s/;.*//' | sort | uniq -c | awk '{n=$1; $1=""; sub(/^ /,""); print $0 " (" n "x)"}' | paste -sd';' -)"
+      local curves; curves=$(grep -E '^\s*ssl_ecdh_curve' <<<"$cfg" | sed -E 's/^\s*ssl_ecdh_curve\s+//; s/;.*//' | sort -u | paste -sd';' -)
+      echo "  ssl_ecdh_curve:  ${curves:-(not set: OpenSSL default list)}"
+      grep -qE '^\s*ssl_prefer_server_ciphers\s+on' <<<"$cfg" && echo "  note: ssl_prefer_server_ciphers on (reported to break PQ to Cloudflare origins after HelloRetryRequest; test before enabling ML-KEM)"
+    fi
+  fi
+  command -v caddy >/dev/null 2>&1 && echo "caddy:    $(caddy version 2>/dev/null | awk '{print $1}') (Go >= 1.24 builds negotiate X25519MLKEM768 by default)"
+  if command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ]; then
+    local t; t=$($S /usr/sbin/sshd -T 2>/dev/null)
+    if [ -n "$t" ]; then
+      echo "sshd:"
+      echo "  kexalgorithms:          $(sed -nE 's/^kexalgorithms //p' <<<"$t")"
+      echo "  passwordauthentication: $(sed -nE 's/^passwordauthentication //p' <<<"$t")   permitrootlogin: $(sed -nE 's/^permitrootlogin //p' <<<"$t")"
+      echo "  host keys:              $(for k in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$k" 2>/dev/null | awk '{print $NF"-"$1}'; done | tr -d '()' | paste -sd' ' -)"
+    else echo "sshd:     (run as root to read effective config)"; fi
+  fi
+  if command -v docker >/dev/null 2>&1; then
+    local d; d=$($S docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}' 2>/dev/null | grep -E ':(443|8443|993|995|465|587|25|5432|3306)->' )
+    [ -n "$d" ] && { echo "containers terminating TLS (check their own OpenSSL, it can be newer than the host's):"; sed 's/^/  /' <<<"$d" | cut -c1-160; }
+  fi
+  echo
+  echo "Next: run 'pqc-check tls <your domains>' and 'pqc-check ssh <this host>' from another machine to see what clients really get."
+}
+
+# ---------------------------------------------------------------- runners
+run_parallel() { # fn items...
+  local fn="$1"; shift
+  # shellcheck disable=SC2163  # exporting the function whose name is in $fn is the point
+  export -f "$fn" sclient starttls_for_port hs_ok hs_proto hs_group key_desc chain_info ver_ge
+  export TIMEOUT
+  printf '%s\n' "$@" | xargs -P "$JOBS" -I{} bash -c "$fn \"\$1\"" _ {} | sort -t$'\t' -k1,1 -k2,2n
+}
+
+render() { # header + rows -> table or tsv
+  if [ "${PQC_CHECK_FORMAT:-table}" = tsv ] || ! command -v column >/dev/null 2>&1; then cat; else column -t -s $'\t'; fi
+}
+
+selftest() {
+  local fail=0 r
+  check() { # name expected-substring actual-line
+    if grep -q -- "$2" <<<"$3"; then echo "ok   $1"; else echo "FAIL $1: expected '$2' in: $3"; fail=1; fi
+  }
+  r=$(probe_tls pq.cloudflareresearch.com);   check "cloudflare research host negotiates hybrid ML-KEM" "PQ-HYBRID" "$r"
+  r=$(probe_tls www.google.com);              check "google negotiates hybrid ML-KEM" "X25519MLKEM768" "$r"
+  r=$(probe_tls tls-v1-2.badssl.com:1012);    check "TLS 1.2-only host is flagged" "NO-TLS1.3" "$r"
+  r=$(probe_tls ecc256.badssl.com);           check "P-256 leaf is flagged" "leaf P-256" "$r"
+  r=$(probe_tls tls-v1-0.badssl.com:1010);    check "TLS 1.0-only host is flagged" "LEGACY-ONLY" "$r"
+  r=$(probe_tls tls-v1-2.badssl.com:1012);    if grep -q "PQ-HYBRID" <<<"$r"; then echo "FAIL classical host reported as PQ: $r"; fail=1; else echo "ok   classical host is not reported as PQ"; fi
+  r=$(probe_ssh github.com);                  check "github.com SSH is post-quantum" "PQ-HYBRID" "$r"
+  return $fail
+}
+
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+main() {
+  local cmd="${1:-}"; shift || true
+  case "$cmd" in
+    -h|--help|help|"") usage 0 ;;
+    -V|--version) echo "pqc-check $VERSION"; exit 0 ;;
+  esac
+  case "$cmd" in
+    tls|ssh|selftest) maybe_reexec_in_docker "$cmd" "$@" ;;
+  esac
+  case "$cmd" in
+    tls)
+      [ $# -gt 0 ] || usage 1
+      { printf 'host\tport\ttls\tgroup (browser-like offer)\thybrid-only works\tlegacy TLS\tleaf key\tCA keys\tverdict\n'; run_parallel probe_tls "$@"; } | render ;;
+    ssh)
+      [ $# -gt 0 ] || usage 1
+      { printf 'host\tport\tbanner\tnegotiated kex\tPQ kex offered\thost key\tauth offered\tverdict\n'; run_parallel probe_ssh "$@"; } | render ;;
+    host) host_report ;;
+    selftest) selftest ;;
+    *) usage 1 ;;
+  esac
+}
+
+main "$@"
